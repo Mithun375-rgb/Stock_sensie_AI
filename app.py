@@ -1,14 +1,15 @@
 import streamlit as st
 import yfinance as yf
 import pandas as pd
-import pandas_ta as ta
+try:
+    import pandas_ta as ta
+except Exception:
+    ta = None
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from sklearn.linear_model import LinearRegression
 import numpy as np
-import time
 from fpdf import FPDF
-import tempfile, os
 from datetime import datetime
 
 # ─── Page Config ─────────────────────────────────────────────────────────────
@@ -155,12 +156,24 @@ def fmt_price(val, symbol):
     cur, _ = get_currency(symbol)
     return f"{cur}{val:,.2f}"
 
+def _flatten_columns(df):
+    if df is not None and isinstance(df.columns, pd.MultiIndex):
+        df = df.copy()
+        df.columns = df.columns.get_level_values(0)
+    return df
+
 @st.cache_data(ttl=300)
 def fetch_stock_data(symbol, period, interval):
     try:
         ticker = yf.Ticker(symbol)
         df = ticker.history(period=period, interval=interval)
-        info = ticker.info
+        df = _flatten_columns(df)
+        if df is not None and not df.empty:
+            df = df[~df.index.duplicated(keep='last')].sort_index()
+        try:
+            info = ticker.info
+        except Exception:
+            info = {}
         return df, info
     except Exception:
         return None, None
@@ -169,20 +182,51 @@ def fetch_stock_data(symbol, period, interval):
 def fetch_current_price(symbol):
     try:
         t = yf.Ticker(symbol)
-        df = t.history(period="2d", interval="1d")
+        df = _flatten_columns(t.history(period="5d", interval="1d"))
         if df is not None and not df.empty:
-            return float(df['Close'].iloc[-1])
+            return float(df['Close'].dropna().iloc[-1])
     except Exception:
         pass
     return None
+
+def _calc_rsi(close, length=14):
+    delta = close.diff()
+    gain = delta.clip(lower=0.0)
+    loss = -delta.clip(upper=0.0)
+    avg_gain = gain.ewm(alpha=1 / length, min_periods=length, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / length, min_periods=length, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+    rsi = 100.0 - (100.0 / (1.0 + rs))
+    both_zero = (avg_gain == 0) & (avg_loss == 0)
+    zero_loss = (avg_loss == 0) & (avg_gain > 0)
+    rsi = rsi.mask(zero_loss, 100.0).mask(both_zero, 50.0)
+    return rsi
+
+def _calc_macd(close, fast=12, slow=26, signal=9):
+    ema_fast = close.ewm(span=fast, adjust=False).mean()
+    ema_slow = close.ewm(span=slow, adjust=False).mean()
+    macd_line = ema_fast - ema_slow
+    signal_line = macd_line.ewm(span=signal, adjust=False).mean()
+    hist = macd_line - signal_line
+    return macd_line, signal_line, hist
+
+def _calc_bbands(close, length=20, std=2):
+    mid = close.rolling(window=length).mean()
+    dev = close.rolling(window=length).std(ddof=0)
+    upper = mid + std * dev
+    lower = mid - std * dev
+    return upper, mid, lower
 
 def calculate_indicators(df):
     df = df.copy()
     df['MA20'] = df['Close'].rolling(window=20).mean()
     df['MA50'] = df['Close'].rolling(window=50).mean()
-    df['RSI']  = ta.rsi(df['Close'], length=14)
-    macd = ta.macd(df['Close'], fast=12, slow=26, signal=9)
-    if macd is not None:
+
+    rsi = ta.rsi(df['Close'], length=14) if ta is not None else None
+    df['RSI'] = rsi if rsi is not None else _calc_rsi(df['Close'], length=14)
+
+    macd = ta.macd(df['Close'], fast=12, slow=26, signal=9) if ta is not None else None
+    if macd is not None and not macd.empty:
         cols = macd.columns.tolist()
         mc = [c for c in cols if c.startswith('MACD_')]
         sc = [c for c in cols if c.startswith('MACDs_')]
@@ -191,21 +235,24 @@ def calculate_indicators(df):
         df['MACD_Signal'] = macd[sc[0]] if sc else 0
         df['MACD_Hist']   = macd[hc[0]] if hc else 0
     else:
-        df['MACD'] = df['MACD_Signal'] = df['MACD_Hist'] = 0
-    bb = ta.bbands(df['Close'], length=20, std=2)
-    if bb is not None:
+        df['MACD'], df['MACD_Signal'], df['MACD_Hist'] = _calc_macd(df['Close'], fast=12, slow=26, signal=9)
+
+    bb = ta.bbands(df['Close'], length=20, std=2) if ta is not None else None
+    if bb is not None and not bb.empty:
         bc = bb.columns.tolist()
         df['BB_Upper'] = bb[[c for c in bc if c.startswith('BBU')][0]]
         df['BB_Lower'] = bb[[c for c in bc if c.startswith('BBL')][0]]
         df['BB_Mid']   = bb[[c for c in bc if c.startswith('BBM')][0]]
     else:
-        df['BB_Upper'] = df['BB_Lower'] = df['BB_Mid'] = df['Close']
+        df['BB_Upper'], df['BB_Mid'], df['BB_Lower'] = _calc_bbands(df['Close'], length=20, std=2)
     return df
 
 def generate_recommendation(df):
     signals, reasons = {}, {}
     latest, prev = df.iloc[-1], df.iloc[-2]
-    if latest['MA20'] > latest['MA50'] and prev['MA20'] <= prev['MA50']:
+    if pd.isna(latest['MA20']) or pd.isna(latest['MA50']) or pd.isna(prev['MA20']) or pd.isna(prev['MA50']):
+        signals['MA Crossover'] = 'HOLD'; reasons['MA Crossover'] = 'Insufficient history for 50-period MA comparison'
+    elif latest['MA20'] > latest['MA50'] and prev['MA20'] <= prev['MA50']:
         signals['MA Crossover'] = 'BUY';  reasons['MA Crossover'] = 'Golden Cross — short MA just crossed above long MA'
     elif latest['MA20'] < latest['MA50'] and prev['MA20'] >= prev['MA50']:
         signals['MA Crossover'] = 'SELL'; reasons['MA Crossover'] = 'Death Cross — short MA just crossed below long MA'
@@ -213,11 +260,17 @@ def generate_recommendation(df):
         signals['MA Crossover'] = 'BUY';  reasons['MA Crossover'] = 'Short MA is above Long MA — bullish trend'
     else:
         signals['MA Crossover'] = 'SELL'; reasons['MA Crossover'] = 'Short MA is below Long MA — bearish trend'
+
     rsi = latest['RSI']
-    if rsi < 30:   signals['RSI'] = 'BUY';  reasons['RSI'] = f'RSI {rsi:.1f} — oversold (below 30)'
+    if pd.isna(rsi):
+        signals['RSI'] = 'HOLD'; reasons['RSI'] = 'Insufficient history for 14-period RSI'
+    elif rsi < 30:   signals['RSI'] = 'BUY';  reasons['RSI'] = f'RSI {rsi:.1f} — oversold (below 30)'
     elif rsi > 70: signals['RSI'] = 'SELL'; reasons['RSI'] = f'RSI {rsi:.1f} — overbought (above 70)'
     else:          signals['RSI'] = 'HOLD'; reasons['RSI'] = f'RSI {rsi:.1f} — neutral zone (30–70)'
-    if latest['MACD'] > latest['MACD_Signal'] and prev['MACD'] <= prev['MACD_Signal']:
+
+    if pd.isna(latest['MACD']) or pd.isna(latest['MACD_Signal']) or pd.isna(prev['MACD']) or pd.isna(prev['MACD_Signal']):
+        signals['MACD'] = 'HOLD'; reasons['MACD'] = 'Insufficient history for MACD signal'
+    elif latest['MACD'] > latest['MACD_Signal'] and prev['MACD'] <= prev['MACD_Signal']:
         signals['MACD'] = 'BUY';  reasons['MACD'] = 'MACD line just crossed above signal line'
     elif latest['MACD'] < latest['MACD_Signal'] and prev['MACD'] >= prev['MACD_Signal']:
         signals['MACD'] = 'SELL'; reasons['MACD'] = 'MACD line just crossed below signal line'
@@ -225,10 +278,14 @@ def generate_recommendation(df):
         signals['MACD'] = 'BUY';  reasons['MACD'] = 'MACD above signal line — positive momentum'
     else:
         signals['MACD'] = 'SELL'; reasons['MACD'] = 'MACD below signal line — negative momentum'
+
     p = latest['Close']
-    if p <= latest['BB_Lower']:   signals['Bollinger'] = 'BUY';  reasons['Bollinger'] = 'Price at lower band — likely to bounce up'
+    if pd.isna(latest['BB_Lower']) or pd.isna(latest['BB_Upper']):
+        signals['Bollinger'] = 'HOLD'; reasons['Bollinger'] = 'Insufficient history for 20-period Bollinger Bands'
+    elif p <= latest['BB_Lower']:   signals['Bollinger'] = 'BUY';  reasons['Bollinger'] = 'Price at lower band — likely to bounce up'
     elif p >= latest['BB_Upper']: signals['Bollinger'] = 'SELL'; reasons['Bollinger'] = 'Price at upper band — likely to pull back'
     else:                         signals['Bollinger'] = 'HOLD'; reasons['Bollinger'] = 'Price within bands — no extreme signal'
+
     buy_c  = sum(1 for s in signals.values() if s == 'BUY')
     sell_c = sum(1 for s in signals.values() if s == 'SELL')
     hold_c = sum(1 for s in signals.values() if s == 'HOLD')
@@ -244,15 +301,14 @@ def generate_recommendation(df):
 # ─── Price Prediction ─────────────────────────────────────────────────────────
 def predict_prices(df, days=14):
     close = df['Close'].values
-    X = np.arange(len(close)).reshape(-1, 1)
+    t_days = ((df.index - df.index[0]).total_seconds() / 86400.0).to_numpy().reshape(-1, 1)
     model = LinearRegression()
-    model.fit(X, close)
-    future_X = np.arange(len(close), len(close) + days).reshape(-1, 1)
+    model.fit(t_days, close)
+    last_date = df.index[-1]
+    future_dates = pd.date_range(start=last_date, periods=days + 1, freq='B')[1:]
+    future_X = ((future_dates - df.index[0]).total_seconds() / 86400.0).to_numpy().reshape(-1, 1)
     predicted = model.predict(future_X)
-    last_date  = df.index[-1]
-    freq       = pd.tseries.frequencies.to_offset(pd.infer_freq(df.index) or 'D')
-    future_dates = pd.date_range(start=last_date, periods=days + 1, freq=freq)[1:]
-    r2 = model.score(X, close)
+    r2 = model.score(t_days, close)
     return future_dates, predicted, r2
 
 
@@ -296,9 +352,15 @@ def plot_prediction(df, symbol):
 
 
 # ─── Volatility ───────────────────────────────────────────────────────────────
+def get_daily_returns(df):
+    daily_close = df['Close'].resample('1D').last().dropna()
+    if len(daily_close) >= 3:
+        return daily_close.pct_change().dropna()
+    return df['Close'].pct_change().dropna()
+
 def get_volatility(df):
-    daily_returns = df['Close'].pct_change().dropna()
-    vol = daily_returns.std() * np.sqrt(252) * 100
+    daily_returns = get_daily_returns(df)
+    vol = float(daily_returns.std() * np.sqrt(252) * 100) if len(daily_returns) > 1 else 0.0
     if vol < 15:   label, color = "LOW",     "#10b981"
     elif vol < 30: label, color = "MEDIUM",  "#f59e0b"
     elif vol < 50: label, color = "HIGH",    "#ef4444"
@@ -444,7 +506,10 @@ def generate_pdf(symbol, price, change, chg_pct, verdict, confidence, signals,
     pdf.set_xy(14, box_y + 16)
     pdf.set_font('Helvetica', '', 9)
     pdf.set_text_color(71, 85, 105)
-    pdf.cell(190, 6, c(f'RSI: {rsi:.1f}   MA20: {cur}{ma20:.2f}   MA50: {cur}{ma50:.2f}'))
+    rsi_str  = f'{rsi:.1f}' if pd.notna(rsi) else 'N/A'
+    ma20_str = f'{cur}{ma20:.2f}' if pd.notna(ma20) else 'N/A'
+    ma50_str = f'{cur}{ma50:.2f}' if pd.notna(ma50) else 'N/A'
+    pdf.cell(190, 6, c(f'RSI: {rsi_str}   MA20: {ma20_str}   MA50: {ma50_str}'))
     pdf.ln(20)
 
     # ── Recommendation ──
@@ -534,12 +599,16 @@ def generate_pdf(symbol, price, change, chg_pct, verdict, confidence, signals,
     pdf.set_x(10)
     pdf.cell(190, 6, 'StockSense AI  |  Built with Python + Streamlit  |  Educational Project', align='C')
 
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix='.pdf')
-    pdf.output(tmp.name)
-    return tmp.name
+    return bytes(pdf.output())
 
 
 # ─── Sidebar ──────────────────────────────────────────────────────────────────
+if 'symbol_input' not in st.session_state:
+    st.session_state.symbol_input = "AAPL"
+
+def _set_symbol(sym):
+    st.session_state.symbol_input = sym
+
 with st.sidebar:
     st.markdown("""
     <div style="padding: 8px 0 20px">
@@ -551,11 +620,11 @@ with st.sidebar:
 
     st.divider()
 
-    raw_symbol = st.text_input("STOCK SYMBOL", value="AAPL", placeholder="AAPL / TCS / ICICIBANK").upper().strip()
+    raw_symbol = st.text_input("STOCK SYMBOL", key="symbol_input", placeholder="AAPL / TCS / ICICIBANK").upper().strip()
 
     if raw_symbol.endswith('.NS') or raw_symbol.endswith('.BO'):
         symbol = raw_symbol
-        st.caption(f"🇮🇳 NSE/BSE detected")
+        st.caption("🇮🇳 NSE/BSE detected")
     elif raw_symbol in INDIAN_STOCKS:
         symbol = raw_symbol + ".NS"
         st.success(f"🇮🇳 Auto → `{symbol}`")
@@ -564,34 +633,42 @@ with st.sidebar:
 
     c1, c2 = st.columns(2)
     with c1:
-        if st.button("AAPL 🇺🇸"):    symbol = "AAPL"
-        if st.button("TSLA 🇺🇸"):    symbol = "TSLA"
-        if st.button("NVDA 🇺🇸"):    symbol = "NVDA"
-        if st.button("GOOGL 🇺🇸"):   symbol = "GOOGL"
+        st.button("AAPL 🇺🇸",      on_click=_set_symbol, args=("AAPL",),      width="stretch")
+        st.button("TSLA 🇺🇸",      on_click=_set_symbol, args=("TSLA",),      width="stretch")
+        st.button("NVDA 🇺🇸",      on_click=_set_symbol, args=("NVDA",),      width="stretch")
+        st.button("GOOGL 🇺🇸",     on_click=_set_symbol, args=("GOOGL",),     width="stretch")
     with c2:
-        if st.button("TCS 🇮🇳"):        symbol = "TCS.NS"
-        if st.button("RELIANCE 🇮🇳"):   symbol = "RELIANCE.NS"
-        if st.button("ICICIBANK 🇮🇳"):  symbol = "ICICIBANK.NS"
-        if st.button("INFY 🇮🇳"):       symbol = "INFY.NS"
+        st.button("TCS 🇮🇳",       on_click=_set_symbol, args=("TCS",),       width="stretch")
+        st.button("RELIANCE 🇮🇳",  on_click=_set_symbol, args=("RELIANCE",),  width="stretch")
+        st.button("ICICIBANK 🇮🇳", on_click=_set_symbol, args=("ICICIBANK",), width="stretch")
+        st.button("INFY 🇮🇳",      on_click=_set_symbol, args=("INFY",),      width="stretch")
 
     st.markdown("<div style='margin-top:12px'></div>", unsafe_allow_html=True)
     period   = st.select_slider("TIME PERIOD", options=["1mo","3mo","6mo","1y","2y"], value="6mo")
     interval = st.selectbox("INTERVAL", ["1d","1h","30m"], index=0)
+    effective_period = period
+    if interval == "30m" and period in ("3mo", "6mo", "1y", "2y"):
+        effective_period = "60d"
+        st.caption("ℹ️ 30m intraday data is capped at 60 days by Yahoo Finance.")
     auto_ref = st.toggle("Auto Refresh (5 min)", value=False)
     st.caption("⚠️ Educational use only. Not financial advice.")
 
 
 # ─── Fetch Data ───────────────────────────────────────────────────────────────
+if not symbol:
+    st.warning("Enter a stock symbol in the sidebar (e.g. `AAPL`, `TCS`, `ICICIBANK`).")
+    st.stop()
+
 currency_sym, currency_code = get_currency(symbol)
 
 st.markdown(f"""
 <div class="header-banner">
     <p class="header-title">StockSense AI</p>
-    <p class="header-sub">// {page.split()[1].lower()} &nbsp;·&nbsp; {symbol} &nbsp;·&nbsp; {period} &nbsp;·&nbsp; {currency_code}</p>
+    <p class="header-sub">// {page.split()[1].lower()} &nbsp;·&nbsp; {symbol} &nbsp;·&nbsp; {effective_period} &nbsp;·&nbsp; {currency_code}</p>
 </div>""", unsafe_allow_html=True)
 
 with st.spinner(f"Fetching {symbol}..."):
-    df, info = fetch_stock_data(symbol, period, interval)
+    df, info = fetch_stock_data(symbol, effective_period, interval)
 
 if df is None or df.empty:
     st.error(f"❌ Could not fetch **{symbol}**.")
@@ -599,22 +676,27 @@ if df is None or df.empty:
     st.stop()
 
 df = calculate_indicators(df)
-df.dropna(inplace=True)
+df.dropna(subset=['Close'], inplace=True)
 if len(df) < 5:
     st.error("Not enough data. Try a longer period.")
     st.stop()
 
 latest  = df.iloc[-1]
 prev    = df.iloc[-2]
-price   = latest['Close']
-change  = price - prev['Close']
-chg_pct = (change / prev['Close']) * 100
+price   = float(latest['Close'])
+change  = price - float(prev['Close'])
+chg_pct = (change / float(prev['Close'])) * 100
 rsi_val = latest['RSI']
 ma20_val = latest['MA20']
 ma50_val = latest['MA50']
 verdict, confidence, signals, reasons = generate_recommendation(df)
 vol, vol_label, vol_color = get_volatility(df)
 v_type  = 'buy' if 'BUY' in verdict else 'sell' if 'SELL' in verdict else 'hold'
+
+rsi_disp  = f"{rsi_val:.1f}" if pd.notna(rsi_val) else "N/A"
+rsi_sub   = "Insufficient data" if pd.isna(rsi_val) else ('Oversold' if rsi_val<30 else 'Overbought' if rsi_val>70 else 'Neutral')
+ma20_disp = fmt_price(ma20_val, symbol) if pd.notna(ma20_val) else "N/A"
+ma50_disp = fmt_price(ma50_val, symbol) if pd.notna(ma50_val) else "N/A"
 
 # ── Metric bar (always shown) ──
 st.markdown(f"""
@@ -626,17 +708,17 @@ st.markdown(f"""
   </div>
   <div class="metric-card">
     <div class="metric-label">RSI (14)</div>
-    <div class="metric-value">{rsi_val:.1f}</div>
-    <div style="color:#334155;font-size:11px;margin-top:3px">{'Oversold' if rsi_val<30 else 'Overbought' if rsi_val>70 else 'Neutral'}</div>
+    <div class="metric-value">{rsi_disp}</div>
+    <div style="color:#334155;font-size:11px;margin-top:3px">{rsi_sub}</div>
   </div>
   <div class="metric-card">
     <div class="metric-label">MA 20</div>
-    <div class="metric-value">{fmt_price(ma20_val, symbol)}</div>
+    <div class="metric-value">{ma20_disp}</div>
     <div style="color:#334155;font-size:11px;margin-top:3px">20-day avg</div>
   </div>
   <div class="metric-card">
     <div class="metric-label">MA 50</div>
-    <div class="metric-value">{fmt_price(ma50_val, symbol)}</div>
+    <div class="metric-value">{ma50_disp}</div>
     <div style="color:#334155;font-size:11px;margin-top:3px">50-day avg</div>
   </div>
   <div class="metric-card">
@@ -683,33 +765,29 @@ if page == "📊 Analyzer":
             </div>""", unsafe_allow_html=True)
 
     st.markdown("""<div class="section-header"><span class="section-title">📊 &nbsp;Price · Bollinger Bands · Volume · RSI</span><div class="section-line"></div></div>""", unsafe_allow_html=True)
-    st.plotly_chart(plot_main_chart(df, symbol), use_container_width=True)
+    st.plotly_chart(plot_main_chart(df, symbol), width="stretch")
 
     st.markdown("""<div class="section-header"><span class="section-title">📉 &nbsp;MACD Indicator</span><div class="section-line"></div></div>""", unsafe_allow_html=True)
-    st.plotly_chart(plot_macd_chart(df), use_container_width=True)
+    st.plotly_chart(plot_macd_chart(df), width="stretch")
 
     with st.expander("🗃️ Raw Data Table"):
-        st.dataframe(df[['Open','High','Low','Close','Volume','MA20','MA50','RSI','MACD','MACD_Signal']].tail(30).round(2), use_container_width=True)
+        st.dataframe(df[['Open','High','Low','Close','Volume','MA20','MA50','RSI','MACD','MACD_Signal']].tail(30).round(2), width="stretch")
 
     # ── PDF Export button ──
     st.markdown("""<div class="section-header"><span class="section-title">📄 &nbsp;Export Report</span><div class="section-line"></div></div>""", unsafe_allow_html=True)
-    _, predicted_vals, r2 = plot_prediction(df, symbol)
-    if st.button("⬇️  Generate & Download PDF Report", use_container_width=True):
-        with st.spinner("Generating PDF..."):
-            pdf_path = generate_pdf(
-                symbol, price, change, chg_pct, verdict, confidence,
-                signals, reasons, rsi_val, ma20_val, ma50_val,
-                vol, vol_label, predicted_vals, currency_sym
-            )
-            with open(pdf_path, 'rb') as f:
-                st.download_button(
-                    label="📄 Click here to download your report",
-                    data=f.read(),
-                    file_name=f"StockSense_{symbol}_{datetime.now().strftime('%Y%m%d')}.pdf",
-                    mime="application/pdf",
-                    use_container_width=True
-                )
-            os.unlink(pdf_path)
+    _, predicted_vals, r2 = predict_prices(df)
+    pdf_bytes = generate_pdf(
+        symbol, price, change, chg_pct, verdict, confidence,
+        signals, reasons, rsi_val, ma20_val, ma50_val,
+        vol, vol_label, predicted_vals, currency_sym
+    )
+    st.download_button(
+        label="⬇️  Download PDF Analysis Report",
+        data=pdf_bytes,
+        file_name=f"StockSense_{symbol}_{datetime.now().strftime('%Y%m%d')}.pdf",
+        mime="application/pdf",
+        width="stretch"
+    )
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -729,10 +807,10 @@ elif page == "💼 Portfolio":
         with a3: p_buy = st.number_input("Buy Price", min_value=0.01, value=100.0, format="%.2f")
         with a4:
             st.markdown("<div style='margin-top:28px'></div>", unsafe_allow_html=True)
-            add_btn = st.button("Add ➕", use_container_width=True)
+            add_btn = st.button("Add ➕", width="stretch")
 
         if add_btn and p_sym:
-            if p_sym in INDIAN_STOCKS and not p_sym.endswith('.NS'):
+            if p_sym in INDIAN_STOCKS and not p_sym.endswith('.NS') and not p_sym.endswith('.BO'):
                 p_sym = p_sym + ".NS"
             st.session_state.portfolio.append({'symbol': p_sym, 'qty': p_qty, 'buy_price': p_buy})
             st.success(f"✅ Added {p_sym}")
@@ -742,11 +820,13 @@ elif page == "💼 Portfolio":
         total_invested = 0
         total_current  = 0
         rows_data = []
+        unavailable_syms = []
 
         for item in st.session_state.portfolio:
             cur_price = fetch_current_price(item['symbol'])
             if cur_price is None:
                 cur_price = item['buy_price']
+                unavailable_syms.append(item['symbol'])
             cur_sym, _ = get_currency(item['symbol'])
             invested   = item['qty'] * item['buy_price']
             current    = item['qty'] * cur_price
@@ -757,6 +837,14 @@ elif page == "💼 Portfolio":
             rows_data.append({**item, 'cur_price': cur_price, 'invested': invested,
                                'current': current, 'pnl': pnl, 'pnl_pct': pnl_pct, 'cur_sym': cur_sym})
 
+        if unavailable_syms:
+            st.warning(f"Live price unavailable for {', '.join(unavailable_syms)} — showing buy price as fallback.")
+
+        currencies_present = {r['cur_sym'] for r in rows_data}
+        sum_prefix = next(iter(currencies_present)) if len(currencies_present) == 1 else ""
+        if len(currencies_present) > 1:
+            st.caption("ℹ️ Portfolio contains mixed currencies (USD & INR); summary totals are unadjusted sums.")
+
         total_pnl     = total_current - total_invested
         total_pnl_pct = (total_pnl / total_invested) * 100 if total_invested else 0
         pnl_col = "#10b981" if total_pnl >= 0 else "#ef4444"
@@ -765,16 +853,16 @@ elif page == "💼 Portfolio":
         <div class="port-summary">
             <div>
                 <div class="metric-label">Total Invested</div>
-                <div class="metric-value" style="font-size:16px">{total_invested:,.2f}</div>
+                <div class="metric-value" style="font-size:16px">{sum_prefix}{total_invested:,.2f}</div>
             </div>
             <div>
                 <div class="metric-label">Current Value</div>
-                <div class="metric-value" style="font-size:16px">{total_current:,.2f}</div>
+                <div class="metric-value" style="font-size:16px">{sum_prefix}{total_current:,.2f}</div>
             </div>
             <div>
                 <div class="metric-label">Total P&L</div>
                 <div style="font-size:18px;font-weight:700;font-family:'JetBrains Mono',monospace;color:{pnl_col}">
-                    {'▲' if total_pnl>=0 else '▼'} {abs(total_pnl):,.2f}
+                    {'▲' if total_pnl>=0 else '▼'} {sum_prefix}{abs(total_pnl):,.2f}
                 </div>
             </div>
             <div>
@@ -798,17 +886,23 @@ elif page == "💼 Portfolio":
         for i, row in enumerate(rows_data):
             pnl_class = "port-profit" if row['pnl'] >= 0 else "port-loss"
             pnl_arrow = "▲" if row['pnl'] >= 0 else "▼"
-            st.markdown(f"""
-            <div class="portfolio-row">
-                <div class="port-sym">{row['symbol']}</div>
-                <div class="port-val">{row['qty']}</div>
-                <div class="port-val">{row['cur_sym']}{row['buy_price']:.2f}</div>
-                <div class="port-val">{row['cur_sym']}{row['cur_price']:.2f}</div>
-                <div class="port-val">{row['cur_sym']}{row['invested']:,.2f}</div>
-                <div class="{pnl_class}">{pnl_arrow} {row['cur_sym']}{abs(row['pnl']):,.2f} ({row['pnl_pct']:+.1f}%)</div>
-            </div>""", unsafe_allow_html=True)
+            r_col, d_col = st.columns([11, 1])
+            with r_col:
+                st.markdown(f"""
+                <div class="portfolio-row">
+                    <div class="port-sym">{row['symbol']}</div>
+                    <div class="port-val">{row['qty']}</div>
+                    <div class="port-val">{row['cur_sym']}{row['buy_price']:.2f}</div>
+                    <div class="port-val">{row['cur_sym']}{row['cur_price']:.2f}</div>
+                    <div class="port-val">{row['cur_sym']}{row['invested']:,.2f}</div>
+                    <div class="{pnl_class}">{pnl_arrow} {row['cur_sym']}{abs(row['pnl']):,.2f} ({row['pnl_pct']:+.1f}%)</div>
+                </div>""", unsafe_allow_html=True)
+            with d_col:
+                if st.button("✕", key=f"del_port_{i}", help=f"Remove {row['symbol']}"):
+                    st.session_state.portfolio.pop(i)
+                    st.rerun()
 
-        if st.button("🗑️ Clear Portfolio", use_container_width=False):
+        if st.button("🗑️ Clear Portfolio"):
             st.session_state.portfolio = []
             st.rerun()
 
@@ -826,7 +920,7 @@ elif page == "💼 Portfolio":
                 font=dict(color=FONT_COLOR, family='Space Grotesk'),
                 legend=dict(font=dict(color='#94a3b8'), bgcolor='rgba(0,0,0,0)'),
                 margin=dict(t=10,b=10,l=10,r=10))
-            st.plotly_chart(fig_pie, use_container_width=True)
+            st.plotly_chart(fig_pie, width="stretch")
     else:
         st.info("No stocks in portfolio yet. Add some above!")
 
@@ -853,7 +947,7 @@ elif page == "🔮 Prediction":
     p4.markdown(f"""<div class="pred-card"><div class="metric-label">Trend</div><div class="metric-value" style="color:{trend_color};font-size:16px">{trend}</div><div style="color:{trend_color};font-size:12px">{pct_change_14:+.2f}% in 14d</div></div>""", unsafe_allow_html=True)
 
     st.markdown("<div style='margin-top:16px'></div>", unsafe_allow_html=True)
-    st.plotly_chart(fig_pred, use_container_width=True)
+    st.plotly_chart(fig_pred, width="stretch")
 
     st.markdown(f"""
     <div style="background:#0c1018;border:1px solid #1e293b;border-radius:12px;padding:16px 20px;margin-top:8px">
@@ -882,7 +976,7 @@ elif page == "⚡ Volatility":
         st.markdown(f"""<div class="vol-gauge-wrap">
             <div style="color:#334155;font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;margin-bottom:4px">Annualised Volatility</div>
         </div>""", unsafe_allow_html=True)
-        st.plotly_chart(plot_volatility_gauge(vol, vol_label, vol_color), use_container_width=True)
+        st.plotly_chart(plot_volatility_gauge(vol, vol_label, vol_color), width="stretch")
         st.markdown(f"""
         <div style="background:#0c1018;border:1px solid #1e293b;border-radius:10px;padding:14px;text-align:center">
             <div style="color:#475569;font-size:11px">What this means</div>
@@ -896,7 +990,7 @@ elif page == "⚡ Volatility":
 
     with v2:
         # Daily returns distribution
-        daily_returns = df['Close'].pct_change().dropna() * 100
+        daily_returns = get_daily_returns(df) * 100
         fig_dist = go.Figure()
         fig_dist.add_trace(go.Histogram(
             x=daily_returns, nbinsx=40, name='Daily Returns',
@@ -916,7 +1010,7 @@ elif page == "⚡ Volatility":
             hoverlabel=dict(bgcolor='#0f1623', bordercolor='#1e293b', font_color='#e2e8f0'))
         fig_dist.update_xaxes(gridcolor=GRID_COLOR, zeroline=False, title='Daily Return %')
         fig_dist.update_yaxes(gridcolor=GRID_COLOR, zeroline=False, title='Frequency')
-        st.plotly_chart(fig_dist, use_container_width=True)
+        st.plotly_chart(fig_dist, width="stretch")
 
         # Stats table
         pos_days = (daily_returns > 0).sum()
@@ -930,7 +1024,13 @@ elif page == "⚡ Volatility":
         </div>""", unsafe_allow_html=True)
 
 
-# Auto-refresh
+# Auto-refresh (non-blocking)
 if auto_ref:
-    time.sleep(300)
-    st.rerun()
+    @st.fragment(run_every=300)
+    def _auto_refresh_tick():
+        if 'last_auto_tick' not in st.session_state:
+            st.session_state.last_auto_tick = datetime.now()
+            return
+        st.session_state.last_auto_tick = datetime.now()
+        st.rerun()
+    _auto_refresh_tick()
